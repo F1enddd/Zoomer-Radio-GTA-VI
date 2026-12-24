@@ -1,0 +1,4 @@
+name = "Zoomer Radio"
+icon_path = "assets/icon-round.png"
+show_metadata = true
+continuous_playback = false
