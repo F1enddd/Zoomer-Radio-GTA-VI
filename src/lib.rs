@@ -5,3 +5,4 @@ pub mod icon;
 pub mod metadata;
 pub mod playback;
 pub mod station;
+pub mod test_signal;
