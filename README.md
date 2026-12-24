@@ -1,25 +1,17 @@
-# Zoomer Radio for GTA VI
+# ZoomerRadio
 
-Независимая библиотека состояния станции и материалы оформления. Это подготовительная часть проекта. Готовой ASI/DLL, регистрации в игре и аудиодвижка в текущей версии нет.
+A single custom GTA VI radio station based on [Yandex Music Radio](https://github.com/decadencefromheaven/gta-vi-yandex-music-radio). Original copyright and MIT license are retained in LICENSE.
 
-## Что работает
+## Build
 
-- Чтение ограниченного формата `zoomer_radio.toml` с проверкой ключей и значений.
-- Модель выбора станции, запуска, ошибки и отключения.
-- Очистка текста названия и исполнителя для отображения.
-- Проверка размеров PNG и подготовленные иконки.
-- Интерфейсы метаданных и управления воспроизведением для отдельной реализации.
+On Windows with the MSVC Rust toolchain, run `cargo build --release --locked --manifest-path asi/Cargo.toml`. The output is `asi/target/release/vi_radio.dll`.
 
-## Требования и проверка
+## Configuration
 
-Rust stable, Python 3 и Pillow для инструментов иконок. См. [BUILD.md](BUILD.md).
+Place `radio.toml` beside the DLL. Copy `assets/icon.png` into an `assets` subdirectory beside the DLL, or set `cover` to your own PNG or 256×256 RGBA8 file. Replace the localhost stream placeholders with authorized HTTP(S) sources. Change the zero-based `selected` index to switch streams. Name and cover are read at startup.
 
-## Основа и авторство
+The audio source supports direct streams, M3U and unencrypted HLS with MPEG-TS/AAC or fragmented MP4. Byte ranges and encrypted HLS are unsupported. This build registers one station. Game playback requires a compatible runtime and has not been verified by the local tests.
 
-Архитектурный ориентир — [Yandex Music Radio](https://github.com/decadencefromheaven/gta-vi-yandex-music-radio), адаптация проекта [GTA-VI-Spotify-Radio](https://github.com/c4k3ss/GTA-VI-Spotify-Radio) автора c4k3ss. В текущую библиотеку исходный код этих проектов не перенесён. Оба проекта публикуют MIT LICENSE, а дополнительные компоненты PhoneKit имеют отдельные уведомления. См. [THIRD_PARTY.md](THIRD_PARTY.md).
+## Tests
 
-## Ограничения
-
-Нативная интеграция с игровым колесом и микшером отсутствует. Подключение к радиопотоку и получение метаданных из эфира не реализованы. Совместимость с GTA VI/VODKA в игре не проверена. Иконки не устанавливаются в игру сами по себе.
-
-[Установка](INSTALL.md) · [История](CHANGELOG.md) · [Участие](CONTRIBUTING.md)
+Run `cargo test --release --locked --manifest-path asi/Cargo.toml hls::tests` for local playlist and decoder tests. Additional tests cover PCM reset and configuration parsing.

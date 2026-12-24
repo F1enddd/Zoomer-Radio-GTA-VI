@@ -1,0 +1,12 @@
+# Place beside the DLL. Change selected (zero-based) to switch streams.
+name = "Zoomer Radio"
+cover = "assets/icon.png"
+selected = 0
+
+[[streams]]
+name = "Local 1"
+url = "http://127.0.0.1:8000/stream"
+
+[[streams]]
+name = "Local 2"
+url = "http://127.0.0.1:8001/stream"
