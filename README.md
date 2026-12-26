@@ -8,7 +8,7 @@ Windows лаунчер и ASI мод для собственных радиос�
 
 ## Скачать
 
-Откройте [Releases](https://github.com/F1enddd/Zoomer-Radio-GTA-VI/releases/latest) и загрузите `ZoomerRadio-0.4.0-beta.1-win-x64.zip`. Для ручной установки ASI без лаунчера скачайте `zoomer-radio-mod-0.4.0-beta.1.zip`.
+Откройте [релиз 0.4.0-beta.1](https://github.com/F1enddd/Zoomer-Radio-GTA-VI/releases/tag/v0.4.0-beta.1) и загрузите `ZoomerRadio-0.4.0-beta.1-win-x64.zip`. Для ручной установки ASI без лаунчера скачайте `zoomer-radio-mod-0.4.0-beta.1.zip`.
 
 ## Установка
 
