@@ -1,8 +1,8 @@
 [package]
-name = "vi_radio"
-version = "0.3.4-rc.1"
+name = "zoomer_radio"
+version = "0.4.0-beta.1"
 edition = "2021"
-description = "A custom radio station on GTA VI's radio wheel (Xbox build 1.0.2.1 under larp), played through the game's own audio"
+description = "Up to eight custom radio stations on GTA VI's radio wheel (Xbox build 1.0.2.1 under larp), played through the game's own audio"
 license = "MIT"
 repository = "https://github.com/F1enddd/Zoomer-Radio-GTA-VI"
 

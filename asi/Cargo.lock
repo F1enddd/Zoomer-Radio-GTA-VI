@@ -841,22 +841,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
-name = "vi_radio"
-version = "0.3.4-rc.1"
-dependencies = [
- "serde",
- "sha2",
- "symphonia",
- "toml",
- "ureq",
- "url",
- "windows",
- "windows-core",
- "windows-future",
- "windows-sys 0.59.0",
-]
-
-[[package]]
 name = "wasi"
 version = "0.11.1+wasi-snapshot-preview1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1168,4 +1152,20 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "zoomer_radio"
+version = "0.4.0-beta.1"
+dependencies = [
+ "serde",
+ "sha2",
+ "symphonia",
+ "toml",
+ "ureq",
+ "url",
+ "windows",
+ "windows-core",
+ "windows-future",
+ "windows-sys 0.59.0",
 ]

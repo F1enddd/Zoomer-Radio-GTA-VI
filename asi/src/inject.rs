@@ -296,6 +296,31 @@ pub fn delay_s() -> f64 {
     f(&QAVG) as f64 / SR + OUT_LATENCY
 }
 
+// ---- Zoomer: the ring is fed by zoomer.rs instead of the Spotify capture ----
+
+/// The station whose audio is in the ring.
+pub static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+/// Bit per station the game ran wave players for since the last poll.
+pub static HEARD: AtomicU32 = AtomicU32::new(0);
+
+pub fn reset_pcm() { RESET_PCM.store(true, Ordering::Release); }
+
+/// Frames waiting in the ring.
+pub fn queued() -> usize { W.load(Ordering::Relaxed).wrapping_sub(R.load(Ordering::Relaxed)) as usize }
+
+/// Interleaved stereo f32 at 48 kHz. One writer thread only.
+pub fn push_pcm(d: &[f32]) {
+    if !FEED.load(Ordering::Relaxed) { return; }
+    let mut w = W.load(Ordering::Relaxed);
+    for f in d.chunks_exact(2) {
+        let at = (w as usize & (NFR - 1)) * 2;
+        RING[at].store(f[0].to_bits(), Ordering::Relaxed);
+        RING[at + 1].store(f[1].to_bits(), Ordering::Relaxed);
+        w = w.wrapping_add(1);
+    }
+    W.store(w, Ordering::Release);
+}
+
 /// Capture thread: one packet, interleaved stereo f32 as captured (None = silent packet of `frames`).
 pub fn push(data: Option<&[f32]>, frames: usize, now: f64) {
     if !FEED.load(Ordering::Relaxed) || frames == 0 { return; }
@@ -371,14 +396,28 @@ unsafe fn build(blk: &mut [f32; FRAMES * 3]) {
 unsafe fn replace(wp: usize) {
     let clone = CLONE.load(Ordering::Relaxed);
     if clone == 0 { return; }
-    let target = core::ptr::read_unaligned((clone + ST_SOUND_ID) as *const u16);
-    if target == 0xffff || core::ptr::read_unaligned((wp + WP_SOUND_ID) as *const u16) != target { return; }
+    let id = core::ptr::read_unaligned((wp + WP_SOUND_ID) as *const u16);
+    if id == 0xffff { return; }
+    let Some(station) = crate::setup::CLONES.iter().position(|c| {
+        let c = c.load(Ordering::Relaxed);
+        c != 0 && core::ptr::read_unaligned((c + ST_SOUND_ID) as *const u16) == id
+    }) else { return };
     let image = IMAGE.load(Ordering::Relaxed);
     let g = rq(image + G_OUT); if g == 0 { return; }
     let ob = rq(g + OUT_BUFS); if ob == 0 { return; }
     let a = rq(image + G_AUDIO); if a == 0 { return; }
     let tick = rd(a + AUDIO_TICK);
     HITS.fetch_add(1, Ordering::Relaxed);
+    HEARD.fetch_or(1 << station, Ordering::Relaxed);
+    if station != ACTIVE.load(Ordering::Relaxed) {
+        // another of our stations (a world radio, or the frames of a retune): silence, never the carrier song
+        let ch = (core::ptr::read_unaligned((wp + WP_CHANNELS) as *const u16) as usize).min(8);
+        for i in 0..ch {
+            let slot = core::ptr::read_unaligned((wp + WP_SLOTS + 2 * i) as *const u16);
+            if slot != 0xffff { std::ptr::write_bytes((ob + slot as usize * 0x400) as *mut f32, 0, FRAMES); }
+        }
+        return;
+    }
     let cell = BLK.0.get();
     let par = (tick & 1) as usize;
     let old = CLOCK.load(Ordering::Acquire);

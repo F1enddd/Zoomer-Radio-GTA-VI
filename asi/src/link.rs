@@ -73,7 +73,7 @@ pub unsafe extern "system" fn vi_link_stop(_: *const u64) -> u32 {
     if !crate::files::stop() { return 1; }
     if !crate::pad::stop() { return 1; }
     if !crate::beat::stop() { return 1; }
-    if !crate::http_audio::stop() { return 1; }
+    if !crate::zoomer::stop() { return 1; }
     STOP.store(true, Ordering::SeqCst);
     // the link thread stops pad + files again on its way out (it may have started them); one that timed out there is
     // handed back and still runs: then no unload. Checked after the link thread is gone, here and on a retry
@@ -306,6 +306,36 @@ pub(crate) fn want_now() -> bool {
     let own_at = own_credit(by_radio || wheel_ours, other || away, plays, OWN_AT_MS.load(Ordering::Relaxed), prev, now);
     let own = own_alive(own_at, prev, now);
     (by_radio || game_counts(plays, own, WORLD_RADIOS.load(Ordering::Relaxed))) && !crate::close::closing()
+}
+
+/// Zoomer: the game half of Link::tick(), without Spotify. True while our station should sound.
+pub(crate) fn poll_want() -> Option<usize> {
+    let image = crate::image_base();
+    let r = if image != 0 { radio_object(image) } else { 0 };
+    let clone = crate::setup::CLONE.load(Ordering::Relaxed);
+    let (cur, on) = if r != 0 { (unsafe { player_station(image, r) }, radio_on(r)) } else { (0, false) };
+    let by_radio = on && crate::setup::index_of(cur).is_some();
+    let plays = clone != 0 && game_plays_us();
+    let other = on && cur != 0 && crate::setup::index_of(cur).is_none();
+    let (now, prev) = (uptime_ms(), TICK_AT_MS.load(Ordering::Relaxed));
+    let w = crate::songs::WHEEL.load(Ordering::Relaxed);
+    let (wheel_ours, wheel_other) = wheel_since(w, WHEEL_TAKEN.swap(w, Ordering::Relaxed));
+    let away = tuned_away(by_radio, wheel_ours, wheel_other, WHEEL_AWAY.load(Ordering::Relaxed));
+    let by_wheel = own_by_wheel(by_radio, wheel_ours, OWN_BY_WHEEL.load(Ordering::Relaxed));
+    OWN_BY_WHEEL.store(by_wheel, Ordering::Relaxed);
+    WHEEL_AWAY.store(away, Ordering::Relaxed);
+    let ends = away && by_wheel;
+    let own_at = own_credit(by_radio || wheel_ours, other || ends, plays, OWN_AT_MS.load(Ordering::Relaxed), prev, now);
+    OWN_AT_MS.store(own_at, Ordering::Relaxed);
+    TICK_AT_MS.store(now, Ordering::Relaxed);
+    let own = plays && own_alive(own_at, prev, now);
+    let heard = crate::inject::HEARD.swap(0, Ordering::Relaxed);
+    if by_radio { return crate::setup::index_of(cur); }
+    if !game_counts(plays, own, false) { return None; }
+    // a radio tuned with its own wheel: the station the game is running wave players for
+    let active = crate::inject::ACTIVE.load(Ordering::Relaxed);
+    if heard != 0 && heard & (1 << active) == 0 { return Some(heard.trailing_zeros() as usize); }
+    Some(active)
 }
 
 impl Link {

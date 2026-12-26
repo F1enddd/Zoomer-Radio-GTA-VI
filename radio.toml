@@ -1,12 +1,15 @@
-# Place beside the DLL. Change selected (zero-based) to switch streams.
+# Образец для ручной установки. Замените адрес на свой прямой поток.
+[[stations]]
 name = "Zoomer Radio"
-cover = "assets/icon.png"
-selected = 0
+source = "http://127.0.0.1:8000/live"
+volume_db = -5
+show_metadata = true
 
-[[streams]]
-name = "Local 1"
-url = "http://127.0.0.1:8000/stream"
+# [[stations]]
+# name = "Мой плейлист"
+# source = 'D:\Radio\live.m3u'
+# icon = 'icons/live.png'
 
-[[streams]]
-name = "Local 2"
-url = "http://127.0.0.1:8001/stream"
+# [[stations]]
+# name = "В дороге"
+# source = 'D:\Music\Drive'

@@ -1,17 +1,72 @@
-# ZoomerRadio
+# Zoomer Radio для GTA VI
 
-A single custom GTA VI radio station based on [Yandex Music Radio](https://github.com/decadencefromheaven/gta-vi-yandex-music-radio). Original copyright and MIT license are retained in LICENSE.
+Windows лаунчер и ASI мод для собственных радиостанций на игровом колесе GTA VI. Добавляйте до восьми станций, выбирайте для каждой ссылку на эфир, файл потока или папку с MP3, меняйте подписи и иконки.
 
-## Build
+![Окно настройки Zoomer Radio](assets/launcher.png)
 
-On Windows with the MSVC Rust toolchain, run `cargo build --release --locked --manifest-path asi/Cargo.toml`. The output is `asi/target/release/vi_radio.dll`.
+> **Бета.** Мод собран и проверен автоматическими тестами. Запуск в самой игре пока не проверен. Мод рассчитан на сборку игры Xbox 1.0.2.1, запускаемую на ПК через совместимый runtime и загрузчик ASI.
 
-## Configuration
+## Скачать
 
-Place `radio.toml` beside the DLL. Copy `assets/icon.png` into an `assets` subdirectory beside the DLL, or set `cover` to your own PNG or 256×256 RGBA8 file. Replace the localhost stream placeholders with authorized HTTP(S) sources. Change the zero-based `selected` index to switch streams. Name and cover are read at startup.
+Откройте [Releases](https://github.com/F1enddd/Zoomer-Radio-GTA-VI/releases/latest) и загрузите `ZoomerRadio-0.4.0-beta.1-win-x64.zip`. Для ручной установки ASI без лаунчера скачайте `zoomer-radio-mod-0.4.0-beta.1.zip`.
 
-The audio source supports direct streams, M3U and unencrypted HLS with MPEG-TS/AAC or fragmented MP4. Byte ranges and encrypted HLS are unsupported. This build registers one station. Game playback requires a compatible runtime and has not been verified by the local tests.
+## Установка
 
-## Tests
+1. Распакуйте архив лаунчера и запустите `ZoomerRadio.exe`.
+2. Укажите существующую папку `mods` вашего загрузчика ASI. Лаунчер запомнит выбранный путь.
+3. Добавьте станции и сохраните настройки. Установщик положит `zoomer_radio.asi` и `radio.toml` в выбранную папку.
+4. Закройте игру перед установкой или сохранением конфигурации, затем запустите игру.
 
-Run `cargo test --release --locked --manifest-path asi/Cargo.toml hls::tests` for local playlist and decoder tests. Additional tests cover PCM reset and configuration parsing.
+Лаунчер обновляет только собственный ASI файл. При замене версии он оставляет предыдущий файл в резервной копии `.bak`. Старый `radio.toml` сохраняется при установке обновления без изменений. При сохранении настроек лаунчер тоже создаёт резервную копию конфигурации.
+
+## Настройка
+
+Настройки хранятся в `radio.toml` рядом с `zoomer_radio.asi`. Изменения применяются после перезапуска игры. Пример с двумя станциями:
+
+```toml
+[[stations]]
+name = "Маяк FM"
+source = "https://radio.example.org/live.mp3"
+icon = 'ZoomerRadio/icons/mayak.png'
+volume_db = -4
+show_metadata = true
+
+[[stations]]
+name = "Моя музыка"
+source = 'D:\Music\Road'
+volume_db = -2
+```
+
+Названия должны укладываться в 255 байт UTF-8. `volume_db` принимает целое число от −20 до +10, по умолчанию −5. Относительные пути отсчитываются от папки с модом. Для путей Windows в TOML удобно использовать одинарные кавычки.
+
+Лаунчер записывает изображения в `ZoomerRadio/icons` и сохраняет PNG рядом с модом. Можно выбрать PNG, JPG или BMP размером до 16 МБ. Для каждой станции можно использовать встроенную галерею. Удаление станции не удаляет её музыку и изображения.
+
+### Источники звука
+
+| Источник | Что указать | Поддержка |
+|---|---|---|
+| Интернет | HTTP или HTTPS адрес аудиопотока | MP3 и AAC, которые поддерживает декодер Windows |
+| Интернет | Прямая ссылка на M3U или M3U8 | M3U и незашифрованный HLS с MPEG-TS или fragmented MP4; HLS byte ranges не поддерживаются |
+| Файл | Локальный MP3 или AAC | Воспроизводится как отдельная станция |
+| Файл | M3U, M3U8, PLS, STRM, URL или TXT с HTTP(S) адресом | Используется первый подходящий URL; для HLS укажите удалённую ссылку на плейлист |
+| Папка | Папка с MP3 | Файлы верхнего уровня по кругу, без вложенных папок |
+
+Для потоков названия берутся из ICY метаданных сервера. Для MP3 файлов читаются теги ID3. Отключите «Названия треков», чтобы не опрашивать метаданные. Потоки подключаются при настройке на станцию и отключаются при уходе с неё.
+
+## Без лаунчера
+
+В `zoomer-radio-mod-0.4.0-beta.1.zip` есть готовый `zoomer_radio.asi`, пример `radio.toml` и `LICENSES.txt`. Поместите файлы в папку загрузчика ASI. Можно скопировать `assets/icon.png` в `ZoomerRadio/icons` или указать собственную иконку.
+
+Подробности находятся в [руководстве по установке](INSTALL.md), [настройке радио](docs/USAGE.md) и [сборке из исходников](BUILD.md).
+
+## Ограничения
+
+- Поддерживается игровая сборка Xbox 1.0.2.1 на ПК runtime. Для другой сборки мод не выполняет игровые патчи.
+- Нужен загрузчик `.asi`, совместимый с выбранным runtime.
+- Совместная установка старого `vi_radio.asi` и `zoomer_radio.asi` не поддерживается.
+- Совместимость с GTA VI не подтверждена запуском в игре.
+- Качество и форматы интернет-потока зависят от его кодека и системного декодера.
+
+В моде сохранены лицензии и уведомления авторов исходного GTA-VI-Spotify-Radio. Список сторонних компонентов и текст лицензий прилагаются к каждому архиву.
+
+Проект не связан с Rockstar Games или Take-Two Interactive.

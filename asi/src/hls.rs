@@ -22,7 +22,10 @@ fn relative(base: &Url, s: &str) -> Result<Url, E> {
 }
 fn fetch(u: &Url) -> Result<(Url, ureq::Response), E> {
     let response = agent().get(u.as_str()).set("Icy-MetaData", "0").call()
-        .map_err(|e| io::Error::other(e.to_string()))?;
+        .map_err(|e| io::Error::other(match e {
+            ureq::Error::Status(code, _) => format!("HTTP {code}"),
+            ureq::Error::Transport(t) => format!("HTTP transport: {:?}", t.kind()),
+        }))?;
     let final_url = url(response.get_url())?;
     Ok((final_url, response))
 }
@@ -105,7 +108,7 @@ pub fn resolve(s: &str) -> Result<Input, E> {
         match parse(&base, text)? {
             Playlist::Links(links) => next = links.into_iter().next().ok_or("empty playlist")?,
             Playlist::Media { sequence, target, segments, ended } => {
-                let first = if ended { sequence } else { sequence + segments.len().saturating_sub(3) as u64 };
+                let first = if ended { sequence } else { sequence.saturating_add(segments.len().saturating_sub(3) as u64) };
                 return Ok(Input::Hls(Hls { base, next: first, target, ended, sequence, segments, init_cache: None }));
             }
         }
@@ -139,7 +142,7 @@ impl Hls {
                 }
                 let (_, response) = fetch(&segment.url)?;
                 bytes.extend_from_slice(&body(response, SEGMENT_LIMIT)?);
-                self.next += 1;
+                self.next = self.next.checked_add(1).ok_or("invalid HLS sequence")?;
                 return Ok(Some(bytes));
             }
             if self.ended { return Ok(None); }

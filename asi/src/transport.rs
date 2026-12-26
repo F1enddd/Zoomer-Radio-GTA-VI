@@ -101,6 +101,7 @@ impl Transport {
         self.in_flight.is_some() || self.queued.is_some()
     }
 
+    #[allow(dead_code)] // Only used by the upstream media-session UI.
     pub fn notice(&self) -> &'static str {
         let action = self
             .queued

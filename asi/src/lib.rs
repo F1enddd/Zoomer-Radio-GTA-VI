@@ -1,9 +1,6 @@
-//! vi_radio: in-process GTA VI (Xbox build 1.0.2.1 on a PC runtime) Spotify radio station: station clone + wheel row +
-//! name + music detour (setup.rs), custom wheel icon or album cover (icon.rs, art.rs), song text (songs.rs), Spotify link
-//! (link.rs), in-car dancing (dance.rs), Spotify's audio through the game (inject.rs).
-//! A plain DLL: vi_radio.asi for any .asi loader (larp's Larp\mods\, VISE's plugins\, ViceASI), vi_radio.dll in
-//! Larp\mods\ as before, or into a running game by tools/inject.py load. It finds the game by its code, not by what the
-//! runtime calls it, and at start-up waits (reads only) until the game has everything it patches.
+//! Zoomer Radio for GTA VI (Xbox build 1.0.2.1 on a PC runtime).
+//! The ASI loader loads zoomer_radio.asi. The station list is read once,
+//! before initializing the wheel, icons and the independent audio player.
 #![allow(clippy::missing_safety_doc)]
 use std::fmt::Write as _;
 use std::io::Write as _;
@@ -35,14 +32,15 @@ pub mod loud;
 pub mod diag;
 pub mod files;
 pub mod art;
-mod media_source;
-mod http_audio;
-mod hls;
 mod config;
+mod hls;
+mod http_audio;
+mod media_source;
+mod transport;
 pub mod close;
 pub mod pad;
 mod hidpad;
-mod transport;
+mod zoomer;
 
 /// The game build every address in this DLL is for: the Xbox Series master build 1.0.2.1 (larp maps it as
 /// larp-image-b99f876b74d4a77f.dll; other runtimes as <runtime>-image-<hash>.dll). Its PE header says this; it is only
@@ -69,18 +67,71 @@ static mut OUR_MODULE: HMODULE = std::ptr::null_mut();
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static mut INSTANCE: HANDLE = std::ptr::null_mut();
 
-/// Log file next to the DLL: ym_radio.log (append).
+/// Log file next to the DLL: zoomer_asi.log (append).
 pub fn log(msg: &str) {
-    let path = our_dir().join("ym_radio.log");
+    let path = our_dir().join("zoomer_asi.log");
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
         let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        let _ = writeln!(f, "{:>6} {}", t % 100000, msg);
+        // one write per line: two threads' lines do not mix (writeln! writes in pieces; the file is opened to append)
+        let _ = f.write_all(format!("{:>6} {}\n", t % 100000, msg).as_bytes());
     }
 }
 
 pub fn our_dir() -> std::path::PathBuf {
     let p = our_path();
     p.parent().map(|d| d.to_path_buf()).unwrap_or_else(|| std::path::PathBuf::from("."))
+}
+
+/// A path as the log shows it, without the player's Windows user name (logs get pasted into public issues): the profile
+/// folder reads %USERPROFILE%, and the name reads <user> wherever else it shows (C:\Users\<name>, Wine's \home\<name>,
+/// or any folder named like the profile).
+pub fn log_path(p: &std::path::Path) -> String {
+    let user = std::env::var("USERNAME").ok();
+    hide_user(p, std::env::var_os("USERPROFILE").map(std::path::PathBuf::from).as_deref(), user.as_deref())
+}
+
+fn hide_user(p: &std::path::Path, home: Option<&std::path::Path>, user: Option<&str>) -> String {
+    use std::path::{Component, Prefix};
+    // \\?\C: is C: and \\?\UNC\server\share is \\server\share: the same folder either way
+    let key = |c: &Component| match c {
+        Component::Prefix(x) => match x.kind() {
+            Prefix::VerbatimDisk(d) | Prefix::Disk(d) => format!("{}:", (d as char).to_ascii_lowercase()),
+            Prefix::VerbatimUNC(s, h) | Prefix::UNC(s, h) => format!(r"\\{}\{}", s.to_string_lossy(), h.to_string_lossy()).to_lowercase(),
+            _ => c.as_os_str().to_string_lossy().to_lowercase(),
+        },
+        _ => c.as_os_str().to_string_lossy().to_lowercase(),
+    };
+    let parts: Vec<Component> = p.components().collect();
+    let hs: Vec<Component> = home.map(|h| h.components().collect()).unwrap_or_default();
+    // the profile's own folder name; a home of only a drive (or nothing) would match every path on it
+    let name = match hs.last() { Some(c @ Component::Normal(_)) => Some(key(c)), _ => None };
+    // the profile folder's name and the account name: they differ after a rename, or as C:\Users\Bob.PC
+    let names: Vec<String> = name.iter().cloned().chain(user.map(str::to_lowercase)).filter(|n| !n.is_empty()).collect();
+    let named = |n: &str| names.iter().any(|x| x == n);
+    let inside = name.is_some() && parts.len() >= hs.len() && parts.iter().zip(&hs).all(|(a, b)| key(a) == key(b));
+    let (mut out, skip) = if inside { (std::path::PathBuf::from("%USERPROFILE%"), hs.len()) } else { (std::path::PathBuf::new(), 0) };
+    let (mut normal, mut users) = (0, false);
+    for c in &parts[skip..] {
+        if let Component::Prefix(x) = c {
+            if let Prefix::UNC(s, h) | Prefix::VerbatimUNC(s, h) = x.kind() {
+                // a server or share named like the user: \\server\Bob
+                let hide = |n: &std::ffi::OsStr| {
+                    let n = n.to_string_lossy();
+                    if named(&n.to_lowercase()) { "<user>".to_string() } else { n.into_owned() }
+                };
+                out.push(format!(r"\\{}\{}", hide(s), hide(h)));
+                continue;
+            }
+        }
+        if let Component::Normal(_) = c {
+            normal += 1;
+            let k = key(c);
+            if (normal == 2 && users) || named(&k) { out.push("<user>"); continue; }
+            if normal == 1 && !inside { users = k == "users" || k == "home"; }
+        }
+        out.push(c.as_os_str());
+    }
+    out.display().to_string()
 }
 
 /// Full path of this DLL.
@@ -250,7 +301,7 @@ unsafe extern "system" fn main_thread(_: *mut core::ffi::c_void) -> u32 {
 }
 
 fn start_up() -> u32 { unsafe {
-    log(&format!("vi_radio loaded from {}", our_dir().display()));
+    log(&format!("Zoomer Radio loaded from {}", log_path(&our_dir())));
     // one active copy per game process
     let name: Vec<u16> = format!("Local\\vi_radio_{}", std::process::id()).encode_utf16().chain(Some(0)).collect();
     let h = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
@@ -261,8 +312,7 @@ fn start_up() -> u32 { unsafe {
         return 1;
     }
     INSTANCE = h; ACTIVE.store(true, Ordering::SeqCst);
-    // the game image, by its code. A process with none (a launcher that also loads .asi files) never gets past this and
-    // is not counted as a start by the updater. A runtime's image module with other code for a minute: another build.
+    // Match the supported game image before starting the player.
     let mut other_since: Option<std::time::Instant> = None;
     let mut waited_logged = false;
     let t0 = std::time::Instant::now();
@@ -303,13 +353,20 @@ fn start_up() -> u32 { unsafe {
     }
     IMAGE.store(base, Ordering::SeqCst);
     // step 2: the v1 recipe in-process
-    let Some(clone) = retry("add_station", 30, 2, || setup::add_station(r)) else { RUNNING.store(false, Ordering::SeqCst); return 1; };
+    // Zoomer: one wheel station per [[stations]] block of radio.toml
+    let stations = zoomer::stations();
+    let mut clones = Vec::new();
+    for (i, station) in stations.iter().enumerate() {
+        let Some(c) = retry("add_station", 30, 2, || setup::add_station(r, i)) else { break };
+        setup::write_name(c + setup::NAME_OFF, &station.name);
+        clones.push(c);
+    }
+    setup::COUNT.store(clones.len(), Ordering::SeqCst);
+    let Some(&clone) = clones.first() else { log("zoomer: no stations added; nothing else patched"); RUNNING.store(false, Ordering::SeqCst); return 1; };
     // the music guard first: self-contained, survives unloads (see silence.rs); covers the old 0x219a62 call-site hook too
     if let Err(e) = silence::install(base, clone) { log(&format!("silence: {e}")); }
     // the station name, then the text lookup's hook that answers it (and the song names, step 4), then our wheel row
     // that hands its key out
-    let station = config::load().unwrap_or_default();
-    setup::write_name(clone + setup::NAME_OFF, &station.name);
     let (tbuf, abuf, sgen) = match songs::install(base, clone + setup::NAME_OFF) {
         Ok(x) => x,
         Err(e) => {
@@ -318,13 +375,12 @@ fn start_up() -> u32 { unsafe {
             (0, 0, 0)
         }
     };
+    icon::load_station_icons(&stations[..clones.len()]);
     let row = retry("row", 30, 2, || setup::install_row(base, r)) == Some(true);
     // in-car dancing on our station (fake stream for the dance call sites, see dance.rs)
     if let Err(e) = dance::install(base, clone) { log(&format!("dance: {e}")); }
-    // item 3: Spotify's audio through the game's wave players (inject.rs; the link lowers Spotify's own output)
+    // Feed the selected station through the game mixer.
     if let Err(e) = inject::install(base, clone) { log(&format!("inject: {e}")); }
-    // item 5: the dance follows the Spotify song's tempo (beat.rs captures Spotify's audio, and feeds inject's ring)
-
     // step 3: the wheel icon (embedded PNG, optionally overridden by icon_rgba.bin next to the DLL); 1/2/8 = not there yet.
     // Our slot and texture follow in the loop at the end (icon::keep), once the game's own icons are loaded.
     // (without our row the wheel never asks for our icon: nothing to install)
@@ -339,13 +395,9 @@ fn start_up() -> u32 { unsafe {
     let state = format!("{{\"pid\": {}, \"image\": {}, \"R\": {}, \"clone\": {}, \"label\": {}, \"title\": {}, \"artist\": {}, \"gen\": {}, \"link\": \"dll\"}}
 ",
                         std::process::id(), base, r, clone, clone + setup::NAME_OFF, tbuf, abuf, sgen);
-    let _ = std::fs::write(our_dir().join("ym_radio_state.json"), state);
+    let _ = std::fs::write(our_dir().join("vi_radio_state.json"), state);
     log(&format!("step 2 done: clone {clone:#x}, state file written"));
-    // step 5: the Spotify link (play/pause by station, song text, dance gate), in-process. Also without the song text:
-    // before v0.3.2-rc.4 a failed songs::install (another mod's hook in the way, issues #8/#10) left the station silent
-    http_audio::start();
-    // Spotify's volume back when the game window is closed (close.rs)
-    close::start();
+    zoomer::start();
     // from here on: our icon slot (made once the game's station icons are loaded) and the covers in it, until an unload
     // asks us to stop (vi_link_stop -> QUIT)
     while !QUIT.load(Ordering::SeqCst) {
@@ -412,5 +464,43 @@ mod live_signature {
             println!("{p}: size {size:#x} timestamp {:#x} signature {}/{} game={}", unsafe { super::pe_timestamp(base) }, sig.0, sig.1, super::is_game(sig));
             unsafe { FreeLibrary(h) };
         }
+    }
+}
+
+#[cfg(test)]
+mod log_path_tests {
+    use super::hide_user;
+    use std::path::Path;
+    #[test]
+    fn the_user_name_stays_out_of_the_log() {
+        let home = Some(Path::new(r"C:\Users\Bob"));
+        let cases = [
+            (r"C:\Users\Bob\AppData\Local\AmericasLauncher\plugins", home, r"%USERPROFILE%\AppData\Local\AmericasLauncher\plugins"),
+            (r"c:\users\BOB\mods", home, r"%USERPROFILE%\mods"),
+            (r"C:\Users\Bob", home, "%USERPROFILE%"),
+            (r"\\?\C:\Users\Bob\Games\mods", home, r"%USERPROFILE%\Games\mods"),
+            (r"\\?\D:\Profiles\Bob\Games\mods", Some(Path::new(r"D:\Profiles\Bob\")), r"%USERPROFILE%\Games\mods"),
+            (r"\\?\UNC\server\share\Bob\mods", Some(Path::new(r"\\server\share\Bob")), r"%USERPROFILE%\mods"),
+            (r"C:\Users\Bobby\mods", home, r"C:\Users\<user>\mods"),
+            (r"\\?\C:\Users\Alice\mods", home, r"\\?\C:\Users\<user>\mods"),
+            (r"C:\Users\Alice\Games\mods", None, r"C:\Users\<user>\Games\mods"),
+            (r"D:\Games\bob\mods", home, r"D:\Games\<user>\mods"),
+            (r"\\server\Bob\Games\mods", home, r"\\server\<user>\Games\mods"),
+            (r"\\?\UNC\nas\Bob\mods", home, r"\\nas\<user>\mods"),
+            (r"\\server\share\mods", home, r"\\server\share\mods"),
+            (r"Z:\home\deck\.wine\drive_c\users\deck\Games\mods", Some(Path::new(r"C:\users\deck")),
+             r"Z:\home\<user>\.wine\drive_c\users\<user>\Games\mods"),
+            (r"D:\Portfolio\vodka-release\v0.5.5\mods", home, r"D:\Portfolio\vodka-release\v0.5.5\mods"),
+            (r"D:\Games\Users\mods", home, r"D:\Games\Users\mods"),
+            (r"C:\Users\Bob\mods", Some(Path::new(r"C:\")), r"C:\Users\<user>\mods"),
+            (r"C:\Users\Bob\mods", Some(Path::new("")), r"C:\Users\<user>\mods"),
+        ];
+        for (p, h, want) in cases { assert_eq!(hide_user(Path::new(p), h, None), want, "{p}"); }
+        // the account name, when the profile folder is named otherwise
+        let pc = Some(Path::new(r"C:\Users\Bob.PC"));
+        assert_eq!(hide_user(Path::new(r"D:\Music\Bob\broken.flac"), pc, Some("Bob")), r"D:\Music\<user>\broken.flac");
+        assert_eq!(hide_user(Path::new(r"C:\Users\Bob.PC\mods"), pc, Some("Bob")), r"%USERPROFILE%\mods");
+        assert_eq!(hide_user(Path::new(r"\\bob\share\mods"), None, Some("Bob")), r"\\<user>\share\mods");
+        assert_eq!(hide_user(Path::new(r"D:\Games\mods"), None, Some("")), r"D:\Games\mods");
     }
 }

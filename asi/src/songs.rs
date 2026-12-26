@@ -53,7 +53,7 @@ static TITLE_KEY: AtomicUsize = AtomicUsize::new(0);
 static ARTIST_KEY: AtomicUsize = AtomicUsize::new(0);
 static TITLE_OBJ: AtomicUsize = AtomicUsize::new(0);
 static ARTIST_OBJ: AtomicUsize = AtomicUsize::new(0);
-static NAME_OBJ: AtomicUsize = AtomicUsize::new(0);
+static NAME_OBJ: [AtomicUsize; crate::setup::MAX_STATIONS] = [const { AtomicUsize::new(0) }; crate::setup::MAX_STATIONS];
 /// The template station's name key (its wheel row's text key; set by setup::install_row): see resolve_hook.
 pub static MODEL_NAME_KEY: AtomicU32 = AtomicU32::new(0);
 pub static TITLE_BUF: AtomicUsize = AtomicUsize::new(0);
@@ -93,8 +93,8 @@ unsafe fn ours_tuned() -> bool {
     let clone = crate::setup::CLONE.load(Ordering::Relaxed);
     if clone == 0 { return false; }
     let em = player_emitter(image, r);
-    if em == 0 { return current_station(r) == clone; }
-    let ours = rq(em + EM_STATION) == clone;
+    if em == 0 { return crate::setup::index_of(current_station(r)).is_some(); }
+    let ours = crate::setup::index_of(rq(em + EM_STATION)).is_some();
     if ours {
         let s = rd(em + EM_STATE);
         if s != 2 { EARLY.fetch_add(1, Ordering::Relaxed); EARLY_STATE.store(s, Ordering::Relaxed); }
@@ -127,12 +127,11 @@ pub(crate) unsafe fn inline_list_has(st: usize, stream: usize) -> Option<bool> {
 /// The helpers' station test for any radio: the stream they picked is one of our clone's. Streams belong to one
 /// station, so VCRR's (the template's) never match, whatever song it plays.
 unsafe fn ours_stream(stream: usize) -> bool {
-    let clone = crate::setup::CLONE.load(Ordering::Relaxed);
-    if clone == 0 || stream == 0 { return false; }
-    match inline_list_has(clone, stream) {
+    if stream == 0 { return false; }
+    crate::setup::CLONES.iter().map(|c| c.load(Ordering::Relaxed)).filter(|&c| c != 0).any(|c| match inline_list_has(c, stream) {
         Some(b) => b,
         None => { LIST_MOVED.store(true, Ordering::Relaxed); false }
-    }
+    })
 }
 
 /// What the hooks saw that goes to the log, logged here on the link thread (link.rs, every 50 ms): a hook runs on a game
@@ -164,8 +163,9 @@ unsafe extern "system" fn artist_stream_key_hook(out: *mut u32, stream: usize) {
 }
 
 unsafe extern "system" fn resolve_hook(ctx: usize, key: u32, flag: usize, out: usize) -> usize {
-    if key == crate::setup::NAME_KEY {
-        let o = NAME_OBJ.load(Ordering::Relaxed);
+    let index = key.wrapping_sub(crate::setup::NAME_KEY) as usize;
+    if index < crate::setup::COUNT.load(Ordering::Relaxed) {
+        let o = NAME_OBJ[index].load(Ordering::Relaxed);
         #[cfg(feature = "dev")] crate::textlog::record(key, o); // research builds: who asks for our name, and when
         if o != 0 {
             // `out`: the asking label's reference to the text block its key was found in. The wheel's label hands its
@@ -237,12 +237,18 @@ pub unsafe fn install(image: usize, name_buf: usize) -> Result<(usize, usize, us
     std::ptr::write_unaligned(tobj as *mut usize, vt); std::ptr::write_unaligned((tobj + 8) as *mut usize, tbuf);
     std::ptr::write_unaligned(aobj as *mut usize, vt); std::ptr::write_unaligned((aobj + 8) as *mut usize, abuf);
     std::ptr::write_unaligned(nobj as *mut usize, vt); std::ptr::write_unaligned((nobj + 8) as *mut usize, name_buf);
-    let station = crate::config::load().unwrap_or_default();
-    write_buf(tbuf, &station.name); write_buf(abuf, "");
+    write_buf(tbuf, "Spotify"); write_buf(abuf, "");
     TITLE_KEY.store(joaat("vi_radio_song_title") as usize, Ordering::SeqCst);
     ARTIST_KEY.store(joaat("vi_radio_song_artist") as usize, Ordering::SeqCst);
     TITLE_OBJ.store(tobj, Ordering::SeqCst); ARTIST_OBJ.store(aobj, Ordering::SeqCst); GEN.store(data + GEN_OFF, Ordering::SeqCst);
-    NAME_OBJ.store(nobj, Ordering::SeqCst);
+    NAME_OBJ[0].store(nobj, Ordering::SeqCst);
+    // the other stations' names: one text object each, over that clone's own label buffer
+    for i in 1..crate::setup::COUNT.load(Ordering::SeqCst) {
+        let obj = data + 0x600 + 0x10 * i;
+        let buf = crate::setup::CLONES[i].load(Ordering::SeqCst) + crate::setup::NAME_OFF;
+        std::ptr::write_unaligned(obj as *mut usize, vt); std::ptr::write_unaligned((obj + 8) as *mut usize, buf);
+        NAME_OBJ[i].store(obj, Ordering::SeqCst);
+    }
     // code: trampolines + thunks within rel32 reach of the image
     let page = hook::near_page(image).ok_or("no free page near the image")?;
     let mut at = page;

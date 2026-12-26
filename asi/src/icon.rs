@@ -16,7 +16,7 @@
 //! submitted draw might still use. Function addresses are this build's.
 use crate::game::*;
 use crate::{hook, log, probe};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::System::Memory::{VirtualAlloc, MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE};
@@ -47,7 +47,84 @@ const LOADED_SITES: [usize; 3] = [0x13b88dc, 0x22cad08, 0x15be7a6];
 pub const OWN_KEY: u64 = 0xf878_d05e_3192_c97e;
 pub const W: usize = 256; pub const H: usize = 256; pub const PIXELS: usize = W * H * 4;
 
-/// Desired content: the base Yandex Music texture or a cover. The slot itself always holds ICON_TEX.
+/// Stations with an `icon` of their own in radio.toml: key OWN_KEY + 1 + index, a slot and texture each. The others share
+/// OWN_KEY's (the built-in icon).
+const STATIONS: usize = crate::setup::MAX_STATIONS;
+/// The biggest icon file read.
+const MAX_FILE: u64 = 16 << 20;
+static STATION_PIXELS: Mutex<[Option<Vec<u8>>; STATIONS]> = Mutex::new([const { None }; STATIONS]);
+static HAS_ICON: [AtomicBool; STATIONS] = [const { AtomicBool::new(false) }; STATIONS];
+/// As ENTRY, SLOT and the slot's texture, per station.
+static STATION_ENTRY: [AtomicUsize; STATIONS] = [const { AtomicUsize::new(0) }; STATIONS];
+static STATION_SLOT: [AtomicUsize; STATIONS] = [const { AtomicUsize::new(0) }; STATIONS];
+static STATION_TEX: [AtomicUsize; STATIONS] = [const { AtomicUsize::new(0) }; STATIONS];
+
+/// The icon key of station `i`'s wheel row. Call load_station_icons first.
+pub fn key_for(i: usize) -> u64 {
+    if i < STATIONS && HAS_ICON[i].load(Ordering::SeqCst) { OWN_KEY + 1 + i as u64 } else { OWN_KEY }
+}
+
+/// The station a key of its own belongs to.
+fn station_of(key: u64) -> Option<usize> {
+    let i = key.wrapping_sub(OWN_KEY + 1);
+    (i < STATIONS as u64).then_some(i as usize)
+}
+
+/// The published entry that answers `key` (0: not ours, or not made yet).
+fn entry_for(key: u64) -> usize {
+    if key == OWN_KEY { return ENTRY.load(Ordering::Acquire); }
+    station_of(key).map_or(0, |i| STATION_ENTRY[i].load(Ordering::Acquire))
+}
+
+/// Read and decode each station's `icon` (PNG, JPG, BMP...; relative to the mod's folder). Before the wheel rows are
+/// built. A station whose file is missing or broken keeps the built-in icon.
+pub fn load_station_icons(stations: &[crate::config::Config]) {
+    let Ok(mut pixels) = STATION_PIXELS.lock() else { return };
+    for (i, station) in stations.iter().take(STATIONS).enumerate() {
+        let path = crate::our_dir().join(&station.icon_path);
+        // no `icon` line and no default file: nothing to say
+        if station.icon_path.as_os_str().is_empty() { continue; }
+        match read_picture(&path) {
+            Ok(data) => { pixels[i] = Some(data); HAS_ICON[i].store(true, Ordering::SeqCst); }
+            Err(e) => log(&format!("icon: station {}: {}: {e}; using the built-in icon", i + 1, crate::log_path(&path))),
+        }
+    }
+}
+
+fn read_picture(path: &std::path::Path) -> Result<Vec<u8>, String> {
+    let size = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
+    if size > MAX_FILE { return Err(format!("{size} bytes is too big")); }
+    let data = std::fs::read(path).map_err(|e| e.to_string())?;
+    crate::art::decode_icon(&data).map_err(|e| e.to_string())?
+        .filter(|p| p.len() == PIXELS)
+        .ok_or_else(|| "no usable picture".to_string())
+}
+
+/// A texture and slot of its own for each station that has an icon. A failure leaves that station's icon blank.
+unsafe fn make_station_entries(image: usize) {
+    let Ok(pixels) = STATION_PIXELS.lock() else { return };
+    for (i, px) in pixels.iter().enumerate() {
+        let Some(px) = px else { continue };
+        let key = OWN_KEY + 1 + i as u64;
+        if lookup(image, key) != 0 { log(&format!("icon: the game knows key {key:#x}; station {} has no icon", i + 1)); continue; }
+        let buf = VirtualAlloc(std::ptr::null(), 0x40000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as usize;
+        if buf == 0 { log("icon: no memory for a station icon"); return; }
+        std::ptr::copy_nonoverlapping(px.as_ptr(), buf as *mut u8, PIXELS);
+        let t = create_over(image, buf, key);
+        if t == 0 || view_record(t) == 0 { log(&format!("icon: station {}: texture not created", i + 1)); continue; }
+        match make_entry(image, t) {
+            Ok((entry, s)) => {
+                STATION_TEX[i].store(t, Ordering::SeqCst);
+                STATION_SLOT[i].store(s, Ordering::SeqCst);
+                STATION_ENTRY[i].store(entry, Ordering::Release);
+                log(&format!("icon: station {}: its own icon (texture {t:#x})", i + 1));
+            }
+            Err(e) => log(&format!("icon: station {}: {e}", i + 1)),
+        }
+    }
+}
+
+/// Desired content: the base Spotify texture or a cover. The slot itself always holds ICON_TEX.
 pub static TEX: AtomicUsize = AtomicUsize::new(0);
 pub static ICON_TEX: AtomicUsize = AtomicUsize::new(0);
 // Original descriptor record of the stable view, restored when a song has no artwork.
@@ -75,8 +152,8 @@ static OURS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// pixels were read MAX_COVERS covers ago, a minute or more). The buffer written is never the one on the wheel.
 struct Cover { hash: u64, buf: usize, tex: usize, used: u64 }
 struct Art {
-    want: Option<Option<(u64, Vec<u8>)>>, // asked for, not shown yet: Some(None) = the Yandex Music icon
-    shown: Option<u64>,                    // the cover on the wheel (None: the Yandex Music icon)
+    want: Option<Option<(u64, Vec<u8>)>>, // asked for, not shown yet: Some(None) = the Spotify icon
+    shown: Option<u64>,                    // the cover on the wheel (None: the Spotify icon)
     covers: Vec<Cover>,
     uses: u64,
     at: Option<Instant>,
@@ -96,8 +173,8 @@ const ART_EVERY: Duration = Duration::from_millis(250);
 
 /// The registry lookup (image+0x4f66960, called all the time): a compare, then the game's own function.
 unsafe extern "system" fn lookup_hook(key: u64, a2: u64, ret: usize) -> u64 {
-    if key == OWN_KEY {
-        let e = ENTRY.load(Ordering::Acquire);
+    if key.wrapping_sub(OWN_KEY) <= STATIONS as u64 {
+        let e = entry_for(key);
         if e != 0 && called_from(ret, &LOOKUP_SITES) { return e as u64; }
     }
     let f: unsafe extern "system" fn(u64, u64) -> u64 = std::mem::transmute(ORIG_LOOKUP.load(Ordering::Relaxed));
@@ -106,7 +183,7 @@ unsafe extern "system" fn lookup_hook(key: u64, a2: u64, ret: usize) -> u64 {
 
 /// The loaded check (image+0x13b8a20(obj), key at obj+8): from the wheel's sites, our key is loaded once published.
 unsafe extern "system" fn loaded_hook(obj: u64, a2: u64, ret: usize) -> u64 {
-    if ENTRY.load(Ordering::Acquire) != 0 && called_from(ret, &LOADED_SITES) && rq(obj as usize + 8) as u64 == OWN_KEY { return 1; }
+    if ENTRY.load(Ordering::Acquire) != 0 && called_from(ret, &LOADED_SITES) && entry_for(rq(obj as usize + 8) as u64) != 0 { return 1; }
     let f: unsafe extern "system" fn(u64, u64) -> u64 = std::mem::transmute(ORIG_LOADED.load(Ordering::Relaxed));
     f(obj, a2)
 }
@@ -213,14 +290,14 @@ unsafe fn steer_view(view: usize, left: usize, record: usize) -> usize {
     if retarget_view(view, record) { record } else { left }
 }
 
-/// art.rs: show this cover (`hash` of its pixels; 256x256 RGBA8, PIXELS bytes) on the wheel, or the Yandex Music icon again
+/// art.rs: show this cover (`hash` of its pixels; 256x256 RGBA8, PIXELS bytes) on the wheel, or the Spotify icon again
 /// (None). keep() does it.
 pub fn show_art(cover: Option<(u64, Vec<u8>)>) {
     if cover.as_ref().is_some_and(|(_, p)| p.len() != PIXELS) { return; }
     if let Ok(mut a) = ART.lock() { a.want = Some(cover); }
 }
 
-/// What the wheel shows or is about to: the hash of a cover, or None for the Yandex Music icon. A cover that could not be
+/// What the wheel shows or is about to: the hash of a cover, or None for the Spotify icon. A cover that could not be
 /// made is not shown, so art.rs asks for it again at its next read.
 pub fn art_target() -> Option<u64> {
     let Ok(a) = ART.lock() else { return None };
@@ -236,7 +313,7 @@ unsafe fn art(image: usize) {
     a.at = Some(Instant::now());
     let Some((hash, px)) = want else {
         a.shown = None;
-        if TEX.swap(icon, Ordering::SeqCst) != icon { log("icon: no cover: the Yandex Music icon again"); }
+        if TEX.swap(icon, Ordering::SeqCst) != icon { log("icon: no cover: the Spotify icon again"); }
         return;
     };
     a.uses += 1;
@@ -333,6 +410,7 @@ pub unsafe fn keep(image: usize) {
         ICON_TEX.store(t, Ordering::SeqCst);
         TEX.store(t, Ordering::SeqCst);
         SLOT.store(s, Ordering::SeqCst);
+        make_station_entries(image);
         // the slot is complete before the hooks hand out the entry
         ENTRY.store(entry, Ordering::Release);
         if r != 0 { set_changed(r); }
@@ -361,6 +439,15 @@ pub unsafe fn keep(image: usize) {
         if r != 0 { set_changed(r); }
         return;
     }
+    for i in 0..STATIONS {
+        let s = STATION_SLOT[i].load(Ordering::SeqCst);
+        if s != 0 && !slot_intact(s, STATION_TEX[i].load(Ordering::SeqCst)) {
+            STATION_ENTRY[i].store(0, Ordering::SeqCst);
+            STATION_SLOT[i].store(0, Ordering::SeqCst);
+            log(&format!("icon: station {}: our mip slot changed under us; its icon stays blank", i + 1));
+            if r != 0 { set_changed(r); }
+        }
+    }
     art(image);
     let content = TEX.load(Ordering::SeqCst);
     let record = if content == t { ICON_RECORD.load(Ordering::SeqCst) } else { view_record(content) };
@@ -373,15 +460,17 @@ pub unsafe fn keep(image: usize) {
     }
 }
 
-/// Load the station cover as 256x256 row-major RGBA8.
+/// A valid legacy/custom RGBA file wins; missing or broken overrides use the embedded PNG.
 fn load_pixels(path: &std::path::Path) -> Result<Vec<u8>, String> {
-    let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let data = if path.extension().is_some_and(|s| s.eq_ignore_ascii_case("png")) {
-        crate::art::decode_icon(&data).map_err(|e| format!("PNG decode: {e}"))?
-            .ok_or_else(|| "PNG has no usable image".to_string())?
-    } else { data };
-    if data.len() != PIXELS { return Err(format!("{}: expected {PIXELS} bytes, got {}", path.display(), data.len())); }
-    Ok(data)
+    match std::fs::read(path) {
+        Ok(data) if data.len() == PIXELS => return Ok(data),
+        Ok(data) => log(&format!("icon: {} has {} bytes, want {PIXELS}; using built-in icon", crate::log_path(path), data.len())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
+        Err(e) => log(&format!("icon: {}: {e}; using built-in icon", crate::log_path(path))),
+    }
+    crate::art::decode_icon(include_bytes!("../../assets/icon.png"))
+        .map_err(|e| format!("built-in icon: {e}"))?
+        .ok_or_else(|| "built-in icon: no usable picture".to_string())
 }
 
 /// Prepare the pixels and hook the wheel's lookups (our row already carries OWN_KEY: a blank icon until keep() publishes
@@ -395,8 +484,7 @@ pub unsafe extern "system" fn vi_icon_install(_: *const u64) -> u32 {
     if ICON_BUF.load(Ordering::SeqCst) != 0 || !PATCHES.lock().map(|p| p.is_empty()).unwrap_or(false) {
         log("icon: already installed"); return 0;
     }
-    let config = crate::config::load().unwrap_or_default();
-    let path = crate::our_dir().join(config.cover);
+    let path = crate::our_dir().join("icon_rgba.bin");
     let data = match load_pixels(&path) { Ok(data) => data, Err(e) => { log(&format!("icon: {e}")); return 3; } };
     use sha2::{Digest, Sha256};
     log(&format!("icon: {} pixels SHA-256 {:x}", if path.is_file() { "override/fallback" } else { "built-in" }, Sha256::digest(&data)));
@@ -456,6 +544,10 @@ pub unsafe extern "system" fn vi_icon_remove(_: *const u64) -> u32 {
         if display != 0 { steer_view(rq(display + 0x28), VIEW_RECORD.load(Ordering::SeqCst), ICON_RECORD.load(Ordering::SeqCst)); }
     }
     ENTRY.store(0, Ordering::SeqCst);
+    for i in 0..STATIONS {
+        STATION_ENTRY[i].store(0, Ordering::SeqCst);
+        STATION_SLOT[i].store(0, Ordering::SeqCst);
+    }
     ICON_BUF.store(0, Ordering::SeqCst);
     SLOT.store(0, Ordering::SeqCst);
     VIEW_RECORD.store(0, Ordering::SeqCst);
@@ -477,6 +569,16 @@ mod tests {
         assert!(!called_from(0x1_4000_0000 + 0x15be97d, &LOOKUP_SITES), "one byte off");
         assert!(!called_from(0x15be97c, &LOOKUP_SITES), "below the image: wraps, never matches");
         assert!(!called_from(0x1_4000_0000 + 0x13b88dc, &LOOKUP_SITES), "a loaded-check site is not a lookup site");
+    }
+
+    #[test]
+    fn station_keys_map_back() {
+        assert_eq!(key_for(0), OWN_KEY, "no icon of its own");
+        assert_eq!(station_of(OWN_KEY), None);
+        assert_eq!(station_of(OWN_KEY + 1), Some(0));
+        assert_eq!(station_of(OWN_KEY + STATIONS as u64), Some(STATIONS - 1));
+        assert_eq!(station_of(OWN_KEY + 1 + STATIONS as u64), None);
+        assert_eq!(station_of(OWN_KEY - 1), None);
     }
 
     #[test]
@@ -532,12 +634,35 @@ mod tests {
             assert_eq!(*(view[3] as *const usize), 22);
             assert!(!retarget_view(cached_view, new));
             assert!(!retarget_view(cached_view, 0));
-            assert!(retarget_view(cached_view, old)); // no cover -> original Yandex Music descriptor
+            assert!(retarget_view(cached_view, old)); // no cover -> original Spotify descriptor
             assert_eq!(view[3], old);
         }
         assert_eq!(old_record, [11; 4]);
         assert_eq!(new_record, [22; 4]);
     }
 
-
+    #[test]
+    fn embedded_icon_and_optional_overrides() {
+        let dir = std::env::temp_dir().join(format!("vi-radio-icon-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir(&dir).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+        let _cleanup = Cleanup(dir.clone());
+        let path = dir.join("icon_rgba.bin");
+        let built_in = load_pixels(&path).expect("missing override uses embedded PNG on a fresh thread");
+        assert_eq!(built_in.len(), PIXELS);
+        // SHA-256 of assets/icon.png's original RGBA pixels, identical to the legacy make_icon.py output.
+        use sha2::{Digest, Sha256};
+        assert_eq!(format!("{:x}", Sha256::digest(&built_in)),
+            "f5996d54e3ae91ce5a0b8544e9514d5cf4418cfe0c12393b96bf2b4e074d63b2",
+            "embedded decoder must preserve the working legacy icon byte for byte");
+        assert!(built_in.iter().skip(3).step_by(4).any(|&a| a < 255), "icon transparency is preserved");
+        let custom = vec![37; PIXELS];
+        std::fs::write(&path, &custom).unwrap();
+        assert_eq!(load_pixels(&path).unwrap(), custom, "valid custom icon wins unchanged");
+        std::fs::write(&path, [1, 2, 3]).unwrap();
+        assert_eq!(load_pixels(&path).unwrap(), built_in, "invalid size falls back");
+        assert_eq!(load_pixels(&dir).unwrap(), built_in, "unreadable override falls back");
+    }
 }

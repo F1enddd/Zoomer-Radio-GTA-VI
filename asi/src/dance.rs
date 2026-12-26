@@ -102,7 +102,7 @@ unsafe fn fake_or(st: usize, s: usize, si: usize) -> usize {
     let page = PAGE.load(Ordering::Relaxed);
     // our station always gets the fake: since item 3 it has a real carrier stream (inject.rs), whose song's beat grid
     // is not what the player hears
-    if page == 0 || st == 0 || st != crate::setup::CLONE.load(Ordering::Relaxed) { return s; }
+    if page == 0 || crate::setup::index_of(st).is_none() { return s; }
     let r = radio_object(image);
     if r == 0 || !radio_on(r) { return 0; }
     if !MUSIC.load(Ordering::Relaxed) { NO_MUSIC.fetch_add(1, Ordering::Relaxed); return 0; }
@@ -122,6 +122,7 @@ unsafe fn fake_or(st: usize, s: usize, si: usize) -> usize {
         std::ptr::write_unaligned((page + 0x360) as *mut f32, bpm);
         std::ptr::write_unaligned((page + 0x364) as *mut f32, tb.rem_euclid(per) as f32);
     }
+    w64(page + 0x78, st as u64); // owner: the station asked about
     FAKES.fetch_add(1, Ordering::Relaxed);
     SITE_FAKE[si].fetch_add(1, Ordering::Relaxed);
     if !FIRST.swap(true, Ordering::Relaxed) { log(&format!("dance: fake stream handed out for our station (first time, t {t:.1} s)")); }

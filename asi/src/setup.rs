@@ -1,4 +1,4 @@
-﻿//! Step 2: the v1 recipe in-process. Clone an idle wheel station (VCRR by default) into our own page as the "Spotify"
+//! Step 2: the v1 recipe in-process. Clone an idle wheel station (VCRR by default) into our own page as the "Spotify"
 //! station, and give it a wheel row of its own. What the clone's music streams do is silence.rs's and inject.rs's
 //! business.
 //! The row: the wheel's UI table (radio object +8, rows {u32 hash, u32 text key, u64 icon key, u32, u32}, u16 count at
@@ -31,6 +31,16 @@ const NO_TEXT: u32 = 0xa4cb4487;
 const ROW_SIZE: usize = 0x18;
 
 pub static CLONE: AtomicUsize = AtomicUsize::new(0);
+/// Zoomer: one clone per station of radio.toml. CLONE stays the first one.
+pub const MAX_STATIONS: usize = 8;
+pub static CLONES: [AtomicUsize; MAX_STATIONS] = [const { AtomicUsize::new(0) }; MAX_STATIONS];
+/// Clones added to the wheel.
+pub static COUNT: AtomicUsize = AtomicUsize::new(0);
+/// Which of our stations `st` is.
+pub fn index_of(st: usize) -> Option<usize> {
+    if st == 0 { return None; }
+    CLONES.iter().position(|c| c.load(Ordering::Relaxed) == st)
+}
 /// The template station (VCRR) the clone was made from.
 pub static TEMPLATE_AT: AtomicUsize = AtomicUsize::new(0);
 /// Our row (in a page of ours, never freed: the wheel copies from it, it never keeps the address, but nothing dangles
@@ -54,6 +64,7 @@ pub unsafe fn template_ready(r: usize) -> bool {
     let count = station_count(r) as usize; let wheel = wheel_count(r) as usize;
     if !(100..255).contains(&count) || !(20..=24).contains(&wheel) { return false; }
     if find_in_list(r, RC_HASH).is_some() { return true; }
+    // checked before the first insert only: the wheel then has the game's own stations
     match find_in_list(r, TEMPLATE) {
         Some((_, tpl)) => rq(tpl) == tpl && rq(tpl + 0x18) == tpl + 0x20 && rq(tpl + 0x190) == tpl + 0x198
             && rq(tpl + 0x268) == tpl + 0x270 && rq(tpl + ST_ASSET) != 0,
@@ -68,14 +79,16 @@ pub unsafe fn ui_ready(r: usize) -> bool {
 }
 
 /// Clone the template into a fresh page and insert it at the end of the wheel. Returns the clone address.
-pub unsafe fn add_station(r: usize) -> Result<usize, String> {
+pub unsafe fn add_station(r: usize, index: usize) -> Result<usize, String> {
+    if index >= MAX_STATIONS { return Err("too many stations".into()); }
+    let hash = RC_HASH.wrapping_add(index as u32);
     if let Some((_, t)) = find_in_list(r, TEMPLATE) { TEMPLATE_AT.store(t, Ordering::SeqCst); }
-    if let Some((i, s)) = find_in_list(r, RC_HASH) { CLONE.store(s, Ordering::SeqCst); log(&format!("custom station already in the list at {i} ({s:#x})")); return Ok(s); }
+    if let Some((i, s)) = find_in_list(r, hash) { CLONES[index].store(s, Ordering::SeqCst); if index == 0 { CLONE.store(s, Ordering::SeqCst); } log(&format!("custom station already in the list at {i} ({s:#x})")); return Ok(s); }
     let (ti, tpl) = find_in_list(r, TEMPLATE).ok_or("template station (VCRR) not in the list")?;
     let ok = rq(tpl) == tpl && rq(tpl + 0x18) == tpl + 0x20 && rq(tpl + 0x190) == tpl + 0x198 && rq(tpl + 0x268) == tpl + 0x270;
     if !ok { return Err("template self pointers do not match the known layout".into()); }
     let count = station_count(r) as usize; let wheel = wheel_count(r) as usize;
-    if !(100..255).contains(&count) || !(20..=24).contains(&wheel) { return Err(format!("unexpected count {count} / wheel {wheel}")); }
+    if !(100..255).contains(&count) || !(20..=24 + index).contains(&wheel) { return Err(format!("unexpected count {count} / wheel {wheel}")); }
     let asset = rq(tpl + ST_ASSET);
     let page = VirtualAlloc(std::ptr::null(), 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as usize;
     if page == 0 { return Err("VirtualAlloc failed".into()); }
@@ -98,12 +111,13 @@ pub unsafe fn add_station(r: usize) -> Result<usize, String> {
     st[0x350..0x360].fill(0); st[0x368..0x3a0].fill(0); wq(page + 0x3a0, 0xbff0000000000000);
     st[0x3e7..0x60a].fill(0); wd(page + ST_SLOT, 0xffffffff);
     // asset: our hash, no tracks, no refs
-    wd(page + AS_OFF + 8, RC_HASH);
+    wd(page + AS_OFF + 8, hash);
     if alen > 0x48 { wd(page + AS_OFF + 0x3c, 0); a[0x40..alen].fill(0); }
     wd(page + AS_OFF + 0x38, 0); wd(page + AS_OFF + 0x14, 0xffffffff); a[0x18..0x40].fill(0);
     wd(page + AS_OFF + 0x2c, 0xffffffff); // no stereo submix effect (0 is not "none"; matters once the station plays, item 3)
     log(&format!("clone page {page:#x} from template wheel[{ti}] {tpl:#x} (asset {alen:#x} bytes)"));
-    CLONE.store(page, Ordering::SeqCst);   // before the insert: the hook must already know it
+    CLONES[index].store(page, Ordering::SeqCst);   // before the insert: the hook must already know it
+    if index == 0 { CLONE.store(page, Ordering::SeqCst); }
     // list insert: list[count] = list[wheel]; count+1; list[wheel] = clone; wheel+1; changed
     let l = r + O_LIST;
     wq(l + 8 * count, rq(l + 8 * wheel)); wd(r + O_COUNT, (count + 1) as u32);
@@ -123,9 +137,10 @@ unsafe extern "system" fn row_scan(rows: usize, count: u16, hash: u32, out: usiz
         e += ROW_SIZE;
     }
     let ours = ROW.load(Ordering::Acquire);
-    if hash == RC_HASH && ours != 0 {
+    let index = hash.wrapping_sub(RC_HASH) as usize;
+    if index < COUNT.load(Ordering::Acquire) && ours != 0 {
         #[cfg(feature = "dev")] ROW_ASKS.fetch_add(1, Ordering::Relaxed);
-        copy_row(ours, out); return;
+        copy_row(ours + index * ROW_SIZE, out); return;
     }
     wd(out + 4, NO_TEXT);
 }
@@ -150,7 +165,8 @@ pub unsafe fn install_row(image: usize, r: usize) -> Result<bool, String> {
     if tab == 0 || n == 0 { return Err("the wheel's UI table is not there".into()); }
     let rows = || (0..n).map(|i| tab + i * ROW_SIZE);
     // a build before 0.3.3 gave our hash to a game row (Thrillbilly's) in this process: its own values are gone
-    if let Some(e) = rows().find(|&e| rd(e) == RC_HASH) {
+    let count = COUNT.load(Ordering::SeqCst);
+    if let Some(e) = rows().find(|&e| (rd(e).wrapping_sub(RC_HASH) as usize) < count) {
         log(&format!("UI row: the game's table already has a row with our hash ({e:#x}, text key {:#x}): an older build changed it in this game session; restart the game", rd(e + 4)));
         return Ok(false);
     }
@@ -159,8 +175,12 @@ pub unsafe fn install_row(image: usize, r: usize) -> Result<bool, String> {
     if row == 0 {
         row = VirtualAlloc(std::ptr::null(), 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as usize;
         if row == 0 { log("UI row: VirtualAlloc failed"); return Ok(false); }
-        wd(row, RC_HASH); wd(row + 4, NAME_KEY); wq(row + 8, crate::icon::OWN_KEY as usize);
-        wd(row + 0x10, rd(tpl + 0x10)); wd(row + 0x14, rd(tpl + 0x14));
+        for i in 0..count {
+            let e = row + i * ROW_SIZE;
+            wd(e, RC_HASH.wrapping_add(i as u32)); wd(e + 4, NAME_KEY.wrapping_add(i as u32));
+            wq(e + 8, crate::icon::key_for(i) as usize);
+            wd(e + 0x10, rd(tpl + 0x10)); wd(e + 0x14, rd(tpl + 0x14));
+        }
         // complete before the scan can hand it out
         ROW.store(row, Ordering::Release);
     }
@@ -228,6 +248,7 @@ mod tests {
             let mut mine = [0u8; ROW_SIZE];
             let m = mine.as_mut_ptr() as usize;
             wd(m, RC_HASH); wd(m + 4, NAME_KEY); wq(m + 8, 0x77); wd(m + 0x10, 0x99);
+            COUNT.store(1, Ordering::SeqCst);
             ROW.store(m, Ordering::SeqCst);
             let got = run(row_scan, tab, 3, RC_HASH);
             let other = run(row_scan, tab, 3, 0x9999);
